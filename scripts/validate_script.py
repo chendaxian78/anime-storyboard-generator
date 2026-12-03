@@ -1,0 +1,169 @@
+# -*- coding: utf-8 -*-
+"""anime-storyboard-generator 分镜文档机械校验器 v1.0（v1.0.37 起随技能交付）
+用法: python3 validate_script.py <分镜md文件>
+只做可机械判定的项；语义项（因果/钩子/表演/美感）不在此列，仍归审片。
+退出码: 0=无 FAIL；1=有 FAIL
+"""
+import re, sys
+
+SHOT_RE = re.compile(r'【镜头(\d+)[：:]\s*([\d.]+)\s*[-–]\s*([\d.]+)\s*秒】')
+FIELD_RE = re.compile(r'^[├└]─\s*\*{0,2}([^：*]+?)\*{0,2}(?:（[^）]*）)?\*{0,2}：(.+)$', re.M)
+BASE = {'中近景': 28, '特写': 16, '近景': 24, '中景': 34, '全景': 0, '远景': 0}
+
+
+def grade_key(js):
+    for k in ('中近景', '特写', '近景', '中景', '全景', '远景'):
+        if k in js:
+            return k
+    return '中景'
+
+
+def is_closeup(js):
+    k = grade_key(js)
+    return k in ('特写', '近景')
+NEG_RE = re.compile(r'(没有|没|未|不曾|并未)[^，。；！？]{0,6}(接|伸手|动|说|抬|追|看|回|笑|出声|落|应)')
+TIME_RE = re.compile(r'(刚(?!才)|正在|瞬间|之时|忽然|突然|立刻|马上|一边)')
+HAND_RE = re.compile(r'(手|握|递|翻|捻|摸|指|腕|捧|掐)')
+AZI_RE = re.compile(r'主光[^｜|]*?[（(]([^）)]+)[）)]')
+AZI_WORDS = ('右前上方', '左前上方', '右后上方', '左后上方', '上方偏左', '上方偏右',
+             '正上方', '上方', '下方偏左', '下方偏右', '下方',
+             '右上方', '左上方', '右下方', '左下方', '右后', '左后', '右前', '左前',
+             '正前', '正后', '画左', '画右', '画面左', '画面右', '画面左后', '画面右后',
+             '下往上', '自下往上', '上往下', '顶光', '底光')
+MOVE_WORDS = ('随持机人', '随人移动', '随人物', '随光柱', '随镜头')
+
+
+def light_segments(f):
+    out = []
+    for seg in re.split(r'[｜|]', f.get('光影色彩', '')):
+        m = re.search(r'[（(]([^）)]+)[）)]', seg)
+        if not m:
+            continue
+        name = seg[:m.start()]
+        name = re.sub(r'(主光|辅光|环境光|环境|光源|＋|\+)', '', name)
+        name = re.sub(r'\d+K', '', name)
+        name = re.split(r'[，,]', name)[0].strip(' 　')
+        out.append((name or '未名', m.group(1)))
+    return out
+
+
+SPK_RE = re.compile(r'([\d.]+)[–\-]([\d.]+)s[^；;。]*?(说话|说|问|答|念|道|喊|报|应|低语|耳语|台词)')
+
+
+def speak_seconds(s):
+    segs = SPK_RE.findall(s['f'].get('节奏', ''))
+    tot = sum(float(b) - float(a) for a, b, _ in segs)
+    return tot if tot > 0 else (s['t1'] - s['t0']) * 0.8
+
+
+def azi_norm(s):
+    if any(w in s for w in MOVE_WORDS):
+        return 'MOVE'
+    for w in AZI_WORDS:
+        if w in s:
+            return w
+    return None
+PUNCT = '，。？！、；：·（）()　 \n\t“”‘’'
+
+
+def parse(path):
+    txt = open(path, encoding='utf-8').read()
+    a = re.search(r'#+\s*【板块十一】', txt)
+    b = re.search(r'#+\s*【板块十二】', txt)
+    if a and b and b.start() > a.start():
+        txt = txt[a.start():b.start()]
+    total = re.search(r'时长：\s*(\d+(?:\.\d+)?)\s*秒', txt)
+    shots, m = [], list(SHOT_RE.finditer(txt))
+    for i, s in enumerate(m):
+        body = txt[s.end(): m[i + 1].start() if i + 1 < len(m) else len(txt)]
+        f = {k.strip(): v.strip() for k, v in FIELD_RE.findall(body)}
+        shots.append(dict(no=int(s.group(1)), t0=float(s.group(2)), t1=float(s.group(3)), f=f))
+    return shots, (float(total.group(1)) if total else None)
+
+
+def chars(s):
+    return len(re.sub('[' + PUNCT + ']', '', s))
+
+
+def scene_key(s):
+    env = s['f'].get('场景环境', '')
+    m = re.search(r'S-([A-Z])', env)
+    if m: return m.group(1)
+    for k, v in (('正厅','A'), ('库房','B'), ('后门','C')):
+        if k in env: return v
+    return '?'
+
+
+def run(path):
+    shots, decl = parse(path)
+    res = []
+    sig = round(sum(x['t1'] - x['t0'] for x in shots), 2)
+    res.append(('时长闭合', f'Σ={sig}s / 标注{decl}s', 'PASS' if decl and abs(sig - decl) < 0.05 else 'FAIL'))
+    bad = [s['no'] for s in shots if len(s['f']) != (20 if s['no'] == 1 else 18)]
+    res.append(('字段数', '异常镜 ' + str(bad) if bad else '全齐', 'FAIL' if bad else 'PASS'))
+    fail = []
+    for s in shots:
+        n = sum(chars(x) for x in re.findall(r'「(.+?)」', s['f'].get('台词/内心独白', '')))
+        lim = BASE[grade_key(s['f'].get('景别', ''))]
+        dur = s['t1'] - s['t0']
+        spk = speak_seconds(s)
+        if n and (n > lim or (spk and n / spk > 6.0)):
+            fail.append(f"镜{s['no']}({n}字/落点{spk:.1f}s={n / spk:.1f}字秒,上限{lim})")
+    res.append(('台词负载（按落点）', '；'.join(fail) if fail else '全部达标', 'FAIL' if fail else 'PASS'))
+    over = [f"镜{s['no']}({chars(s['f'].get('画面内容', ''))}字)" for s in shots
+            if chars(s['f'].get('画面内容', '')) > 120]
+    res.append(('画面内容≤120', '；'.join(over) if over else '全部达标', 'FAIL' if over else 'PASS'))
+    miss = [s['no'] for s in shots if '末帧' not in s['f'].get('节奏', '')]
+    res.append(('末帧锚', '缺:' + str(miss) if miss else '全有', 'FAIL' if miss else 'PASS'))
+    hits = [f"镜{s['no']}「{mt.group(0)}」" for s in shots for mt in NEG_RE.finditer(s['f'].get('画面内容', ''))]
+    res.append(('否定动作', (f'{len(hits)}处 ' + '；'.join(hits[:6]) + ('…' if len(hits) > 6 else '')) if hits else '0处',
+                'FAIL' if hits else 'PASS'))
+    hits = [f"镜{s['no']}「{mt.group(0)}」" for s in shots for mt in TIME_RE.finditer(s['f'].get('画面内容', ''))]
+    res.append(('时间态词', (f'{len(hits)}处 ' + '；'.join(hits)) if hits else '0处', 'FAIL' if hits else 'PASS'))
+    grp = {}
+    for s in shots:
+        for name, azi in light_segments(s['f']):
+            a = azi_norm(azi)
+            if a is None or a == 'MOVE':
+                continue
+            grp.setdefault(name, {}).setdefault(a, []).append(s['no'])
+    multi = {k: v for k, v in grp.items() if len(v) > 1}
+    desc = '；'.join(f"{k}:{len(v)}种方位{ {a: ns for a, ns in v.items()} }" for k, v in grp.items())
+    detail = '；'.join(f"{k} 出现{len(v)}种方位{list(v)}（镜{sum(v.values(), [])}）" for k, v in multi.items())
+    res.append(('光位方位（按光源分组）', detail if multi else (desc or '无可解析光位'), 'WARN' if multi else 'PASS'))
+    hand = [s['no'] for s in shots
+            if is_closeup(s['f'].get('景别', ''))
+            and HAND_RE.search(s['f'].get('画面内容', ''))]
+    res.append(('手部特写配额', f'{len(hand)}镜 {hand}（上限2/30秒）', 'WARN' if len(hand) > 2 else 'PASS'))
+    dark, tot = [], len(shots)
+    for s in shots:
+        m = re.search(r'1[:：](\d+)', s['f'].get('光影色彩', ''))
+        if m and int(m.group(1)) >= 6:
+            dark.append(s['no'])
+    ratio = len(dark) / tot if tot else 0
+    res.append(('暗光镜占比（≤1:6）', f'{len(dark)}/{tot}={ratio:.0%}（上限70%）' + (f' 暗光镜{dark}' if dark else ''),
+                'WARN' if ratio > 0.7 else 'PASS'))
+    SRC_RE = re.compile(r'(从[^，。；]{0,6}(落下|滚出|掉下|滑出|滑开)|脱手|滑落|跌落)')
+    SRC_OK = re.compile(r'(掏出|掌心|握着|端|持|捏|攥|摊着|袋里|手里|口袋|腰后|背上|刀鞘)')
+    src = []
+    for i, s in enumerate(shots):
+        c = s['f'].get('画面内容', '')
+        prev = shots[i - 1]['f'].get('画面内容', '') if i else ''
+        if SRC_RE.search(c) and not SRC_OK.search(c) and not SRC_OK.search(prev):
+            src.append(s['no'])
+    res.append(('前因提示（物件来源）', f'镜{src} 出现落/脱/滑，同镜未交代来源，走片三问之一' if src else '无提示',
+                'WARN' if src else 'PASS'))
+    miss = [s['no'] for s in shots if not s['f'].get('目的') or not s['f'].get('转场')]
+    res.append(('目的+转场', '缺:' + str(miss) if miss else '全有', 'FAIL' if miss else 'PASS'))
+    return res
+
+
+if __name__ == '__main__':
+    r = run(sys.argv[1])
+    print('| 检查项 | 结果 | 判定 |')
+    print('|---|---|---|')
+    n_fail = sum(1 for _, _, c in r if c == 'FAIL')
+    for a, b, c in r:
+        print(f'| {a} | {b} | {c} |')
+    print(f'\nFAIL {n_fail} 项 / 共 {len(r)} 项')
+    sys.exit(1 if n_fail else 0)
