@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """anime-storyboard-generator 分镜文档机械校验器 v1.0（v1.0.37 起随技能交付）
 用法: python3 validate_script.py <分镜md文件>
+      python3 validate_script.py --list   # 列出全部检查项（项数以本命令为准）
 只做可机械判定的项；语义项（因果/钩子/表演/美感）不在此列，仍归审片。
 退出码: 0=无 FAIL；1=有 FAIL
 """
@@ -45,6 +46,30 @@ def light_segments(f):
         name = re.split(r'[，,]', name)[0].strip(' 　')
         out.append((name or '未名', m.group(1)))
     return out
+
+
+CN_ORDER = ['一','二','三','四','五','六','七','八','九','十','十一','十二','十三']
+BLOCK_KEY = {'一':'原文诊断','二':'剧情分析','三':'角色识别','四':'画面调度','五':'剧本时长',
+             '六':'美术风格','七':'角色参考图','八':'角色音色','九':'场景参考图','十':'道具参考图',
+             '十一':'脚本','十二':'自然语言编译','十三':'画面崩坏'}
+HEAD_RE = re.compile(r'^【板块([一二三四五六七八九十]+)】([^\n（(]*)', re.M)
+NAMES = ['板块序', '板块齐全（13）', '时长闭合', '字段数', '台词负载（按落点）', '画面内容≤120',
+         '末帧锚', '否定动作', '时间态词', '光位方位（按光源分组）', '手部特写配额',
+         '暗光镜占比（≤1:6）', '前因提示（物件来源）', '目的+转场']
+
+
+def block_checks(txt):
+    hs = HEAD_RE.findall(txt)
+    if len(hs) < 2:
+        return [('板块序', '单板块稿，不适用', 'PASS'), ('板块齐全（13）', '单板块稿，不适用', 'PASS')]
+    seq = [h[0] for h in hs]
+    bad_name = [f'板块{n}应为{BLOCK_KEY[n]}，实为{nm.strip()[:10]}'
+                for n, nm in hs if n in BLOCK_KEY and BLOCK_KEY[n][:2] not in nm]
+    order = '顺序正确' if seq == CN_ORDER[:len(seq)] else '实际 ' + '/'.join(seq)
+    return [('板块序', order, 'PASS' if seq == CN_ORDER[:len(seq)] else 'FAIL'),
+            ('板块齐全（13）',
+             '齐全' if len(hs) == 13 and not bad_name else f'{len(hs)} 个' + ('；' + '；'.join(bad_name) if bad_name else ''),
+             'PASS' if len(hs) == 13 and not bad_name else 'FAIL')]
 
 
 SPK_RE = re.compile(r'([\d.]+)[–\-]([\d.]+)s[^；;。]*?(说话|说|问|答|念|道|喊|报|应|低语|耳语|台词)')
@@ -95,8 +120,9 @@ def scene_key(s):
 
 
 def run(path):
+    txt = open(path, encoding='utf-8').read()
     shots, decl = parse(path)
-    res = []
+    res = block_checks(txt)
     sig = round(sum(x['t1'] - x['t0'] for x in shots), 2)
     res.append(('时长闭合', f'Σ={sig}s / 标注{decl}s', 'PASS' if decl and abs(sig - decl) < 0.05 else 'FAIL'))
     bad = [s['no'] for s in shots if len(s['f']) != (20 if s['no'] == 1 else 18)]
@@ -159,6 +185,10 @@ def run(path):
 
 
 if __name__ == '__main__':
+    if len(sys.argv) == 2 and sys.argv[1] == '--list':
+        for i, n in enumerate(NAMES, 1):
+            print(f'{i}. {n}')
+        sys.exit(0)
     r = run(sys.argv[1])
     print('| 检查项 | 结果 | 判定 |')
     print('|---|---|---|')
