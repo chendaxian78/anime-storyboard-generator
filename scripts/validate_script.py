@@ -11,6 +11,9 @@ SHOT_RE = re.compile(r'【镜头(\d+)[：:]\s*([\d.]+)\s*[-–]\s*([\d.]+)\s*秒
 FIELD_RE = re.compile(r'^[├└]─\s*\*{0,2}([^：*]+?)\*{0,2}(?:（[^）]*）)?\*{0,2}：(.+)$', re.M)
 BASE = {'中近景': 28, '特写': 16, '近景': 24, '中景': 34, '全景': 0, '远景': 0}
 
+S1 = ['景别','拍摄角度','机位高度','构图','角色位置','场景空间方位','承接状态','场景环境','群演在场声明','谁面对谁','轴线','机位','光影色彩','画面内容','运镜','声音','节奏','目的','台词/内心独白','转场']
+S2 = ['人物一致性','在场角色声明','入场/离场','群演在场声明','场景环境','景别','拍摄角度','机位高度','构图','机位','光影色彩','画面内容','运镜','声音','节奏','目的','台词/内心独白','转场']
+
 
 def grade_key(js):
     for k in ('中近景', '特写', '近景', '中景', '全景', '远景'):
@@ -53,9 +56,10 @@ BLOCK_KEY = {'一':'原文诊断','二':'剧情分析','三':'角色识别','四
              '六':'美术风格','七':'角色参考图','八':'角色音色','九':'场景参考图','十':'道具参考图',
              '十一':'脚本','十二':'自然语言编译','十三':'画面崩坏'}
 HEAD_RE = re.compile(r'^【板块([一二三四五六七八九十]+)】([^\n（(]*)', re.M)
-NAMES = ['板块序', '板块齐全（13）', '时长闭合', '字段数', '台词负载（按落点）', '画面内容≤120',
-         '末帧锚', '否定动作', '时间态词', '光位方位（按光源分组）', '手部特写配额',
-         '暗光镜占比（≤1:6）', '前因提示（物件来源）', '目的+转场']
+NAMES = ['板块序', '板块齐全（13）', '时长闭合', '字段数', '字段名与顺序', '镜头编号连续',
+         '单脚本≤30秒', '台词负载（按落点）', '画面内容≤120', '末帧锚', '末镜结尾状态',
+         '否定动作', '时间态词', '光位可解析', '光位方位（按光源分组）', '手部特写配额',
+         '暗光镜占比（≤1:6）', '前因提示（物件来源）', '在场角色提示', '目的+转场']
 
 
 def block_checks(txt):
@@ -101,9 +105,11 @@ def parse(path):
     shots, m = [], list(SHOT_RE.finditer(txt))
     for i, s in enumerate(m):
         body = txt[s.end(): m[i + 1].start() if i + 1 < len(m) else len(txt)]
-        f = {k.strip(): v.strip() for k, v in FIELD_RE.findall(body)}
-        shots.append(dict(no=int(s.group(1)), t0=float(s.group(2)), t1=float(s.group(3)), f=f))
-    return shots, (float(total.group(1)) if total else None)
+        pairs = [(m.group(1).strip(), m.group(2).strip()) for m in FIELD_RE.finditer(body)]
+        f = dict(pairs)
+        shots.append(dict(no=int(s.group(1)), t0=float(s.group(2)), t1=float(s.group(3)), f=f,
+                          order=[k for k, _ in pairs]))
+    return shots, (float(total.group(1)) if total else None), txt
 
 
 def chars(s):
@@ -121,12 +127,37 @@ def scene_key(s):
 
 def run(path):
     txt = open(path, encoding='utf-8').read()
-    shots, decl = parse(path)
+    shots, decl, body_txt = parse(path)
     res = block_checks(txt)
     sig = round(sum(x['t1'] - x['t0'] for x in shots), 2)
     res.append(('时长闭合', f'Σ={sig}s / 标注{decl}s', 'PASS' if decl and abs(sig - decl) < 0.05 else 'FAIL'))
     bad = [s['no'] for s in shots if len(s['f']) != (20 if s['no'] == 1 else 18)]
     res.append(('字段数', '异常镜 ' + str(bad) if bad else '全齐', 'FAIL' if bad else 'PASS'))
+    bad_names = []
+    for s in shots:
+        exp = S1 if s['no'] == 1 else S2
+        got = s['order']
+        if got != exp:
+            i = 0
+            while i < min(len(got), len(exp)) and got[i] == exp[i]:
+                i += 1
+            g = got[i] if i < len(got) else '（缺）'
+            e = exp[i] if i < len(exp) else '（多出）'
+            bad_names.append(f"镜{s['no']} 第{i + 1}位 期望「{e}」实为「{g}」")
+    res.append(('字段名与顺序', '；'.join(bad_names[:4]) + ('…' if len(bad_names) > 4 else '') if bad_names else '20/18 全对',
+                'FAIL' if bad_names else 'PASS'))
+    nums = [s['no'] for s in shots]
+    res.append(('镜头编号连续', '/'.join(map(str, nums)) if nums != list(range(1, len(nums) + 1)) else '1..N',
+                'PASS' if nums == list(range(1, len(nums) + 1)) else 'FAIL'))
+    n_decl = len(re.findall(r'时长：\s*[\d.]+\s*秒', body_txt))
+    over = decl is not None and decl > 30.0 + 1e-6
+    over_sig = sig > 30.0 + 1e-6
+    if n_decl > 1:
+        res.append(('单脚本≤30秒', f'多脚本稿（{n_decl} 处时长声明），逐块人工核', 'WARN'))
+    elif over or over_sig:
+        res.append(('单脚本≤30秒', f'声明{decl}s／Σ{sig}s（上限30s）', 'FAIL'))
+    else:
+        res.append(('单脚本≤30秒', f'声明{decl}s／Σ{sig}s', 'PASS'))
     fail = []
     for s in shots:
         n = sum(chars(x) for x in re.findall(r'「(.+?)」', s['f'].get('台词/内心独白', '')))
@@ -141,6 +172,10 @@ def run(path):
     res.append(('画面内容≤120', '；'.join(over) if over else '全部达标', 'FAIL' if over else 'PASS'))
     miss = [s['no'] for s in shots if '末帧' not in s['f'].get('节奏', '')]
     res.append(('末帧锚', '缺:' + str(miss) if miss else '全有', 'FAIL' if miss else 'PASS'))
+    _ms = list(SHOT_RE.finditer(body_txt))
+    tail = body_txt[_ms[-1].start():] if _ms else body_txt
+    has_end = '结尾状态' in tail
+    res.append(('末镜结尾状态', '已写' if has_end else '末镜块内未找到「结尾状态」', 'PASS' if has_end else 'FAIL'))
     hits = [f"镜{s['no']}「{mt.group(0)}」" for s in shots for mt in NEG_RE.finditer(s['f'].get('画面内容', ''))]
     res.append(('否定动作', (f'{len(hits)}处 ' + '；'.join(hits[:6]) + ('…' if len(hits) > 6 else '')) if hits else '0处',
                 'FAIL' if hits else 'PASS'))
@@ -153,6 +188,19 @@ def run(path):
             if a is None or a == 'MOVE':
                 continue
             grp.setdefault(name, {}).setdefault(a, []).append(s['no'])
+    no_light = []
+    for s in shots:
+        raw = s['f'].get('光影色彩', '')
+        if not raw:
+            continue
+        segs = light_segments(s['f'])
+        if any(azi_norm(a) for _, a in segs):
+            continue
+        if any(w in raw for w in AZI_WORDS):
+            continue
+        no_light.append(s['no'])
+    res.append(('光位可解析', '镜' + str(no_light) + ' 光影色彩无带方位光源' if no_light else '逐镜可解析',
+                'FAIL' if no_light else 'PASS'))
     multi = {k: v for k, v in grp.items() if len(v) > 1}
     desc = '；'.join(f"{k}:{len(v)}种方位{ {a: ns for a, ns in v.items()} }" for k, v in grp.items())
     detail = '；'.join(f"{k} 出现{len(v)}种方位{list(v)}（镜{sum(v.values(), [])}）" for k, v in multi.items())
@@ -179,6 +227,14 @@ def run(path):
             src.append(s['no'])
     res.append(('前因提示（物件来源）', f'镜{src} 出现落/脱/滑，同镜未交代来源，走片三问之一' if src else '无提示',
                 'WARN' if src else 'PASS'))
+    weak = []
+    for s in shots:
+        roster = re.findall(r'@角参(\d+)', s['f'].get('角色位置', '') + s['f'].get('在场角色声明', ''))
+        pic = s['f'].get('画面内容', '')
+        miss_p = [n for n in sorted(set(roster), key=int) if f'@角参{n}' not in pic]
+        if miss_p:
+            weak.append(f"镜{s['no']}缺@角参{'/'.join(miss_p)}")
+    res.append(('在场角色提示', '；'.join(weak) if weak else '在场角色均在画面内容出现', 'WARN' if weak else 'PASS'))
     miss = [s['no'] for s in shots if not s['f'].get('目的') or not s['f'].get('转场')]
     res.append(('目的+转场', '缺:' + str(miss) if miss else '全有', 'FAIL' if miss else 'PASS'))
     return res
